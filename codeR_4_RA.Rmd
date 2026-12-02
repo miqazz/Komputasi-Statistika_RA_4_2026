@@ -1,0 +1,434 @@
+---
+title: "TUBES KOMSTAT"
+author: "Teresa Christiani Purba"
+date: "2026-11-30"
+output: pdf_document
+---
+
+```{r}
+rm(list = ls())
+graphics.off()
+
+SEED        <- 124
+N_MC        <- 1000
+B_BOOT      <- 500
+M_SAMPEL_MC <- 100
+ALPHA       <- 0.05
+
+# Lokasi dataset
+data <- "D:/100_25.csv"
+
+if (!file.exists(data)) {
+  stop("Dataset tidak ditemukan!")
+}
+
+# Selanjutnya gunakan bagian 1 yang sudah disesuaikan.
+DIR_TABEL  <- "Hasil_Analisis/Tabel"
+DIR_GRAFIK <- "Hasil_Analisis/Grafik"
+dir.create(DIR_TABEL,  recursive = TRUE, showWarnings = FALSE)
+dir.create(DIR_GRAFIK, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r}
+# 1. PEMERIKSAAN DATA
+data <- read.csv("D:/100_25.csv", stringsAsFactors = FALSE)
+stopifnot("AGB" %in% names(data), is.numeric(data$AGB))
+x <- data$AGB
+n <- length(x)
+
+cat("\n PEMERIKSAAN DATA \n")
+cat("Dimensi dataset      :", nrow(data), "baris x", ncol(data), "kolom\n")
+cat("Nama kolom           :", paste(names(data), collapse = ", "), "\n")
+str(data)
+cat("Missing value        :", sum(is.na(data)), "\n")
+cat("Baris duplikat       :", sum(duplicated(data)), "\n")
+cat("AGB berulang / unik  :", sum(duplicated(x)), "/", length(unique(x)), "\n")
+cat("Nilai AGB <= 0       :", sum(x <= 0), "\n")
+cat("Nilai AGB tak hingga :", sum(!is.finite(x)), "\n")
+# Lognormal dan Gamma butuh data positif. Semua AGB > 0, jadi tidak ada
+# transformasi atau penghapusan data yang diperlukan.
+if (anyNA(x) || any(!is.finite(x)) || any(x <= 0))
+  stop("AGB mengandung NA/tak hingga/nol/negatif. Tangani dulu secara metodologis.")
+
+# Skewness dan excess kurtosis dengan koreksi sampel (setara type 2 e1071)
+skew <- function(v) {
+  k <- length(v); m2 <- mean((v - mean(v))^2)
+  g1 <- mean((v - mean(v))^3) / m2^1.5
+  g1 * sqrt(k * (k - 1)) / (k - 2)
+}
+kurt <- function(v) {
+  k <- length(v); m2 <- mean((v - mean(v))^2)
+  g2 <- mean((v - mean(v))^4) / m2^2 - 3
+  (k - 1) / ((k - 2) * (k - 3)) * ((k + 1) * g2 + 6)
+}
+
+deskriptif <- data.frame(
+  Statistik = c("n", "Mean", "Median", "Varians (n-1)", "Standar deviasi",
+                "Minimum", "Q1", "Q3", "Maksimum", "Koef. variasi",
+                "Skewness", "Excess kurtosis"),
+  Nilai = c(n, mean(x), median(x), var(x), sd(x), min(x),
+            unname(quantile(x, .25)), unname(quantile(x, .75)), max(x),
+            sd(x) / mean(x), skew(x), kurt(x)))
+cat("\n STATISTIK DESKRIPTIF AGB\n"); print(deskriptif, digits = 8)
+write.csv(deskriptif, file.path(DIR_TABEL, "statistik_deskriptif.csv"), row.names = FALSE)
+```
+
+```{r}
+# 2. ESTIMASI PARAMETER: METHOD OF MOMENTS
+
+xbar <- mean(x); s2 <- var(x)
+est_mom <- list(
+  Normal    = function(v) c(mean(v), sd(v)),
+  Lognormal = function(v) { q <- log(1 + var(v) / mean(v)^2)
+                            c(log(mean(v)) - q / 2, sqrt(q)) },
+  Gamma     = function(v) c(mean(v)^2 / var(v), var(v) / mean(v)))
+par_n <- est_mom$Normal(x);  par_l <- est_mom$Lognormal(x);  par_g <- est_mom$Gamma(x)
+
+
+stopifnot(all(is.finite(c(par_n, par_l, par_g))),
+          par_n[2] > 0, par_l[2] > 0, par_g[1] > 0, par_g[2] > 0)
+
+parameter <- data.frame(
+  Distribusi = c("Normal", "Normal", "Lognormal", "Lognormal", "Gamma", "Gamma"),
+  Parameter  = c("mean", "sd", "meanlog", "sdlog", "shape", "scale"),
+  Nilai      = c(par_n, par_l, par_g))
+cat("\n PARAMETER MoM \n"); print(parameter, digits = 8)
+cat("rate Gamma = 1/scale =", 1 / par_g[2], "\n")
+write.csv(parameter, file.path(DIR_TABEL, "parameter_MoM.csv"), row.names = FALSE)
+```
+
+```{r}
+
+# 3. PEMBANGKITAN BILANGAN ACAK: TRANSFORMASI INVERS
+
+set.seed(SEED)
+U <- runif(n)
+
+cat("\n CEK Uniform(0,1) \n")
+cat("Rentang U:", range(U), "| mean U:", mean(U), "(teori 0,5) | var U:", var(U), "(teori 1/12 = 0,0833)\n")
+ks_u <- ks.test(U, "punif")
+cat("KS U vs Uniform(0,1): D =", ks_u$statistic, ", p =", ks_u$p.value, "\n")
+
+qfun <- list(
+  Normal    = function(u) qnorm(u,  mean = par_n[1], sd = par_n[2]),
+  Lognormal = function(u) qlnorm(u, meanlog = par_l[1], sdlog = par_l[2]),
+  Gamma     = function(u) qgamma(u, shape = par_g[1], scale = par_g[2]))
+pfun <- list(
+  Normal    = function(v) pnorm(v,  mean = par_n[1], sd = par_n[2]),
+  Lognormal = function(v) plnorm(v, meanlog = par_l[1], sdlog = par_l[2]),
+  Gamma     = function(v) pgamma(v, shape = par_g[1], scale = par_g[2]))
+
+sim <- lapply(qfun, function(f) unname(f(U)))
+
+# Nilai hasil harus berhingga (tidak ada NA/Inf); Lognormal dan Gamma harus > 0
+stopifnot(all(is.finite(unlist(sim))), length(sim$Normal) == n)
+stopifnot(all(sim$Lognormal > 0), all(sim$Gamma > 0))
+
+# Verifikasi transformasi invers: F(F^{-1}(U)) harus kembali ke U
+cek_inv <- sapply(names(sim), function(k) max(abs(pfun[[k]](sim[[k]]) - U)))
+cat("\n CEK F(F^-1(U)) = U (selisih maksimum) \n"); print(cek_inv)
+
+# Bukti bahwa Lognormal memang exp(kuantil Normal) pada skala log
+cat("Selisih maks qlnorm(U) vs exp(qnorm(U, meanlog, sdlog)):",
+    max(abs(sim$Lognormal - exp(qnorm(U, par_l[1], par_l[2])))), "\n")
+
+# Inversi numerik manual (bisection) untuk Gamma, sebagai pembuktian bahwa
+# X = F^{-1}(U) memang menyelesaikan F(X) = U. Dicek pada 200 nilai U pertama.
+inv_bisect <- function(u, cdf, lo, hi, tol = 1e-10) {
+  while (hi - lo > tol) { mid <- (lo + hi) / 2
+    if (cdf(mid) < u) lo <- mid else hi <- mid }
+  (lo + hi) / 2
+}
+x_manual <- sapply(U[1:200], inv_bisect, cdf = pfun$Gamma, lo = 0, hi = 5000)
+cat("Selisih maks bisection manual vs qgamma (200 nilai):",
+    max(abs(x_manual - sim$Gamma[1:200])), "\n")
+
+write.csv(data.frame(
+  Pemeriksaan = c("Mean U", "Varians U", "D KS U vs Uniform(0,1)", "p-value KS U",
+                  "Maks |F(X)-U| Normal", "Maks |F(X)-U| Lognormal", "Maks |F(X)-U| Gamma",
+                  "Maks |qlnorm(U) - exp(qnorm(U))|", "Maks |bisection - qgamma| (200 nilai)"),
+  Nilai = c(mean(U), var(U), unname(ks_u$statistic), ks_u$p.value,
+            unname(cek_inv["Normal"]), unname(cek_inv["Lognormal"]), unname(cek_inv["Gamma"]),
+            max(abs(sim$Lognormal - exp(qnorm(U, par_l[1], par_l[2])))),
+            max(abs(x_manual - sim$Gamma[1:200])))),
+  file.path(DIR_TABEL, "cek_transformasi_invers.csv"), row.names = FALSE)
+
+ringkas <- function(v) c(Mean = mean(v), Varians = var(v), SD = sd(v),
+                         Skewness = skew(v), Excess_Kurtosis = kurt(v),
+                         Minimum = min(v), Maksimum = max(v),
+                         Jumlah_Negatif = sum(v < 0))
+tab_sim <- rbind(Data_AGB = ringkas(x), Normal = ringkas(sim$Normal),
+                 Lognormal = ringkas(sim$Lognormal), Gamma = ringkas(sim$Gamma))
+cat("\n RINGKASAN DATA vs SIMULASI TUNGGAL (n =", n, ", seed", SEED, ") \n")
+print(round(tab_sim, 4))
+write.csv(as.data.frame(tab_sim), file.path(DIR_TABEL, "ringkasan_simulasi_tunggal.csv"))
+
+# Mean dan varians TEORETIS dari parameter MoM vs hasil pembangkitan
+mean_teori <- c(Normal = par_n[1],
+                Lognormal = exp(par_l[1] + par_l[2]^2 / 2),
+                Gamma = par_g[1] * par_g[2])
+var_teori  <- c(Normal = par_n[2]^2,
+                Lognormal = (exp(par_l[2]^2) - 1) * exp(2 * par_l[1] + par_l[2]^2),
+                Gamma = par_g[1] * par_g[2]^2)
+teori_vs_sim <- data.frame(
+  Distribusi = names(sim),
+  Mean_Teoretis = unname(mean_teori), Mean_Simulasi = sapply(sim, mean),
+  Varians_Teoretis = unname(var_teori), Varians_Simulasi = sapply(sim, var))
+rownames(teori_vs_sim) <- NULL
+cat("\n MEAN & VARIANS TEORETIS vs HASIL PEMBANGKITAN \n"); print(teori_vs_sim, digits = 8)
+write.csv(teori_vs_sim, file.path(DIR_TABEL, "teoretis_vs_simulasi.csv"), row.names = FALSE)
+
+# Selisih relatif mean dan varians terhadap data
+sel_rel <- data.frame(
+  Distribusi = names(sim),
+  Selisih_Mean_persen    = sapply(sim, function(v) 100 * (mean(v) - xbar) / xbar),
+  Selisih_Varians_persen = sapply(sim, function(v) 100 * (var(v) - s2) / s2))
+rownames(sel_rel) <- NULL
+cat("\n SELISIH RELATIF (%) \n"); print(sel_rel, digits = 4)
+write.csv(sel_rel, file.path(DIR_TABEL, "selisih_relatif.csv"), row.names = FALSE)
+
+# Skewness teoretis (tidak disamakan oleh MoM)
+sl2 <- par_l[2]^2
+skew_teori <- data.frame(
+  Distribusi = c("Normal", "Lognormal", "Gamma"),
+  Skewness_Teoretis = c(0, (exp(sl2) + 2) * sqrt(exp(sl2) - 1), 2 / sqrt(par_g[1])))
+cat("\n SKEWNESS TEORETIS \n"); print(skew_teori)
+write.csv(skew_teori, file.path(DIR_TABEL, "skewness_teoretis.csv"), row.names = FALSE)
+
+# Peluang nilai negatif pada Normal (keterbatasan pada data AGB)
+p_neg <- pnorm(0, par_n[1], par_n[2])
+cat("\nP(X < 0) teoretis Normal :", p_neg, "\n")
+cat("Proporsi negatif simulasi:", mean(sim$Normal < 0), "\n")
+write.csv(data.frame(P_negatif_teoretis = p_neg,
+                     Jumlah_negatif_simulasi = sum(sim$Normal < 0),
+                     Proporsi_negatif_simulasi = mean(sim$Normal < 0),
+                     Nilai_terkecil_simulasi = min(sim$Normal)),
+          file.path(DIR_TABEL, "nilai_negatif_normal.csv"), row.names = FALSE)
+
+# Simpan bilangan acak yang dibangkitkan
+write.csv(data.frame(U = U, Normal = sim$Normal, Lognormal = sim$Lognormal,
+                     Gamma = sim$Gamma),
+          file.path(DIR_TABEL, "bilangan_acak_dibangkitkan.csv"), row.names = FALSE)
+```
+
+```{r}
+# ----------------------------------------------------------------------
+# 4. EVALUASI: KUANTIL, PELUANG EKOR
+# ----------------------------------------------------------------------
+pr <- c(.01, .05, .25, .50, .75, .95, .99)
+kuantil <- rbind(Data_AGB = quantile(x, pr),
+                 Normal = quantile(sim$Normal, pr),
+                 Lognormal = quantile(sim$Lognormal, pr),
+                 Gamma = quantile(sim$Gamma, pr))
+colnames(kuantil) <- paste0("Q", pr * 100)
+cat("\n PERBANDINGAN KUANTIL \n"); print(round(kuantil, 4))
+write.csv(as.data.frame(kuantil), file.path(DIR_TABEL, "perbandingan_kuantil.csv"))
+
+peluang_ekor <- data.frame(
+  Distribusi = c("Data_AGB", names(sim)),
+  P_AGB_kurang_20 = c(mean(x < 20), sapply(pfun, function(f) f(20))),
+  P_AGB_lebih_300 = c(mean(x > 300), sapply(pfun, function(f) 1 - f(300))))
+cat("\n PELUANG EKOR \n"); print(peluang_ekor, digits = 4)
+write.csv(peluang_ekor, file.path(DIR_TABEL, "peluang_ekor.csv"), row.names = FALSE)
+```
+
+```{r}
+# ----------------------------------------------------------------------
+# 5. EVALUASI: KOLMOGOROV-SMIRNOV + BOOTSTRAP PARAMETRIK (ANALISIS TAMBAHAN)
+# ----------------------------------------------------------------------
+# p-value KS standar tidak valid bila parameter diestimasi dari data yang
+# sama. Distribusi D dikalibrasi dengan bootstrap parametrik: bangkitkan
+# sampel dengan transformasi invers dari parameter terestimasi, estimasi
+# ulang parameter, hitung D lagi.
+ks_D <- function(v, cdf) {
+  v <- sort(v); k <- length(v); F0 <- cdf(v); i <- seq_len(k)
+  max(max(i / k - F0), max(F0 - (i - 1) / k))
+}
+cdf_par <- list(
+  Normal    = function(p) function(v) pnorm(v, p[1], p[2]),
+  Lognormal = function(p) function(v) plnorm(v, p[1], p[2]),
+  Gamma     = function(p) function(v) pgamma(v, shape = p[1], scale = p[2]))
+qf_par <- list(
+  Normal    = function(u, p) qnorm(u, p[1], p[2]),
+  Lognormal = function(u, p) qlnorm(u, p[1], p[2]),
+  Gamma     = function(u, p) qgamma(u, shape = p[1], scale = p[2]))
+
+set.seed(SEED + 2)
+tabel_ks <- do.call(rbind, lapply(names(sim), function(k) {
+  p0 <- est_mom[[k]](x)
+  D0 <- ks_D(x, cdf_par[[k]](p0))
+  Db <- replicate(B_BOOT, { y <- qf_par[[k]](runif(n), p0)
+                            py <- est_mom[[k]](y); ks_D(y, cdf_par[[k]](py)) })
+  pv <- (1 + sum(Db >= D0)) / (B_BOOT + 1)
+  data.frame(Distribusi = k, D_Observasi = D0, Rata2_D_Bootstrap = mean(Db),
+             P_Value_Bootstrap = pv,
+             Keputusan = ifelse(pv < ALPHA, "Tolak H0", "Tidak menolak H0"))
+}))
+cat("\n KS BOOTSTRAP PARAMETRIK (B =", B_BOOT, ") \n"); print(tabel_ks, digits = 5)
+cat("p terkecil yang mungkin:", 1 / (B_BOOT + 1), "\n")
+write.csv(tabel_ks, file.path(DIR_TABEL, "hasil_KS_bootstrap.csv"), row.names = FALSE)
+```
+
+```{r}
+# ----------------------------------------------------------------------
+# 6. REPLIKASI PEMBANGKITAN (stabilitas momen hasil PBA)
+# ----------------------------------------------------------------------
+set.seed(SEED + 1)
+rep_momen <- lapply(names(sim), function(k)
+  t(replicate(N_MC, { y <- qf_par[[k]](runif(n), est_mom[[k]](x))
+                      c(Mean = mean(y), Varians = var(y), Skewness = skew(y)) })))
+names(rep_momen) <- names(sim)
+ringkasan_rep <- do.call(rbind, lapply(names(rep_momen), function(k) {
+  z <- rep_momen[[k]]
+  data.frame(Distribusi = k,
+             Mean_RataRata = mean(z[, 1]), SD_Mean = sd(z[, 1]),
+             Varians_RataRata = mean(z[, 2]), SD_Varians = sd(z[, 2]),
+             Skewness_RataRata = mean(z[, 3]), SD_Skewness = sd(z[, 3]))
+}))
+cat("\n 1.000 REPLIKASI PEMBANGKITAN (n =", n, "per replikasi) \n")
+print(ringkasan_rep, digits = 6)
+cat("sigma/sqrt(n) =", sd(x) / sqrt(n), "(pembanding SD mean)\n")
+write.csv(ringkasan_rep, file.path(DIR_TABEL, "replikasi_pembangkitan.csv"), row.names = FALSE)
+```
+
+```{r}
+# ----------------------------------------------------------------------
+# 7. ILUSTRASI PENERAPAN BILANGAN ACAK: SIMULASI MONTE CARLO (TAMBAHAN)
+# ----------------------------------------------------------------------
+# Memakai bilangan acak hasil PBA (kolom Normal/Lognormal/Gamma pada
+# bagian 3) sebagai "populasi simulasi". Pada tiap replikasi diambil
+# sampel acak M_SAMPEL_MC nilai (dengan pengembalian), lalu dihitung
+# rata-ratanya. Diulang N_MC kali -> sebaran rata-rata sampel.
+set.seed(SEED + 3)
+mc_mean <- sapply(sim, function(pop)
+  replicate(N_MC, mean(sample(pop, M_SAMPEL_MC, replace = TRUE))))
+mc_mean_data <- replicate(N_MC, mean(sample(x, M_SAMPEL_MC, replace = TRUE)))
+
+ringkasan_mc <- data.frame(
+  Sumber = c("Data AGB", names(sim)),
+  Rata2_Mean_Sampel = c(mean(mc_mean_data), colMeans(mc_mean)),
+  SD_Mean_Sampel    = c(sd(mc_mean_data), apply(mc_mean, 2, sd)),
+  Q2.5  = c(quantile(mc_mean_data, .025), apply(mc_mean, 2, quantile, .025)),
+  Q97.5 = c(quantile(mc_mean_data, .975), apply(mc_mean, 2, quantile, .975)),
+  Mean_Populasi = c(mean(x), sapply(sim, mean)),
+  SE_Teoretis   = c(sd(x) / sqrt(M_SAMPEL_MC), sapply(sim, sd) / sqrt(M_SAMPEL_MC)))
+rownames(ringkasan_mc) <- NULL
+cat("\n MONTE CARLO: rata-rata sampel (m =", M_SAMPEL_MC, ", replikasi =", N_MC, ") \n")
+print(ringkasan_mc, digits = 6)
+write.csv(ringkasan_mc, file.path(DIR_TABEL, "ringkasan_monte_carlo.csv"), row.names = FALSE)
+```
+
+```{r}
+# ----------------------------------------------------------------------
+# 8. GRAFIK
+# ----------------------------------------------------------------------
+warna <- c(Normal = "#1f77b4", Lognormal = "#d62728", Gamma = "#2ca02c")
+
+# 8a. Eksplorasi AGB
+png(file.path(DIR_GRAFIK, "eksplorasi_AGB.png"), 1300, 570, res = 150); par(mfrow = c(1, 2), cex = 1.1)
+hist(x, breaks = 40, freq = FALSE, col = "grey85", border = "white",
+     main = "Histogram AGB", xlab = "AGB"); lines(density(x), lwd = 2)
+boxplot(x, horizontal = TRUE, col = "grey85", main = "Boxplot AGB", xlab = "AGB")
+dev.off()
+
+# 8b. Alur transformasi invers: U -> F^-1 -> X (contoh Gamma)
+png(file.path(DIR_GRAFIK, "transformasi_invers.png"), 1500, 600, res = 150); par(mfrow = c(1, 3), cex = 1.1)
+hist(U, breaks = 30, freq = FALSE, col = "grey85", border = "white",
+     main = "1. U ~ Uniform(0,1)", xlab = "u"); abline(h = 1, lwd = 2, col = "red")
+uu <- seq(0.001, 0.999, length.out = 500)
+plot(uu, qfun$Gamma(uu), type = "l", lwd = 2, col = warna["Gamma"],
+     main = "2. Kuantil Gamma F^-1(u)", xlab = "u", ylab = "x = F^-1(u)")
+pts <- c(.2, .5, .9); segments(pts, 0, pts, qfun$Gamma(pts), lty = 2)
+segments(0, qfun$Gamma(pts), pts, qfun$Gamma(pts), lty = 2)
+hist(sim$Gamma, breaks = 40, freq = FALSE, col = adjustcolor(warna["Gamma"], .4),
+     border = "white", main = "3. X ~ Gamma", xlab = "x")
+curve(dgamma(x, shape = par_g[1], scale = par_g[2]), add = TRUE, lwd = 2)
+dev.off()
+
+# 8c. Histogram data + densitas teoretis
+png(file.path(DIR_GRAFIK, "histogram_fit.png"), 1200, 750, res = 150)
+hist(x, breaks = 40, freq = FALSE, col = "grey90", border = "white",
+     main = "Histogram AGB dan Kurva Densitas Distribusi Terestimasi",
+     xlab = "AGB", xlim = c(-200, 800), ylim = c(0, 0.0115))
+curve(dnorm(x, par_n[1], par_n[2]), add = TRUE, col = warna["Normal"], lwd = 2)
+curve(dlnorm(x, par_l[1], par_l[2]), add = TRUE, col = warna["Lognormal"], lwd = 2)
+curve(dgamma(x, shape = par_g[1], scale = par_g[2]), add = TRUE, col = warna["Gamma"], lwd = 2)
+legend("topright", names(warna), col = warna, lwd = 2, bty = "n")
+dev.off()
+
+# 8d. Histogram hasil pembangkitan vs densitas data
+png(file.path(DIR_GRAFIK, "histogram_simulasi.png"), 1500, 600, res = 150); par(mfrow = c(1, 3), cex = 1.1)
+for (k in names(sim)) {
+  hist(sim[[k]], breaks = 40, freq = FALSE, col = adjustcolor(warna[k], .4),
+       border = "white", main = paste("Bilangan acak", k), xlab = "AGB",
+       xlim = c(-200, 850), ylim = c(0, 0.0095))
+  lines(density(x), lwd = 2)
+}
+dev.off()
+
+# 8e. Density plot gabungan
+png(file.path(DIR_GRAFIK, "density_gabungan.png"), 1200, 750, res = 150)
+plot(density(x), lwd = 3, main = "Densitas Data AGB dan Bilangan Acak Hasil Pembangkitan",
+     xlab = "AGB", xlim = c(-200, 800), ylim = c(0, 0.0095))
+for (k in names(sim)) lines(density(sim[[k]]), col = warna[k], lwd = 2)
+legend("topright", c("Data AGB", names(warna)), col = c("black", warna), lwd = c(3, 2, 2, 2), bty = "n")
+dev.off()
+
+# 8f. Q-Q plot
+png(file.path(DIR_GRAFIK, "qq_plot.png"), 1500, 600, res = 150); par(mfrow = c(1, 3), cex = 1.1)
+for (k in names(sim)) {
+  qqplot(sim[[k]], x, pch = 16, cex = .4, col = warna[k], main = paste("Q-Q Plot:", k),
+         xlab = "Kuantil bilangan acak", ylab = "Kuantil data AGB")
+  abline(0, 1, lwd = 2)
+}
+dev.off()
+
+# 8g. ECDF vs CDF teoretis
+png(file.path(DIR_GRAFIK, "ecdf_cdf.png"), 1200, 750, res = 150)
+plot(ecdf(x), main = "ECDF AGB dan CDF Teoretis", xlab = "AGB", ylab = "F(x)",
+     lwd = 2, do.points = FALSE, xlim = c(-200, 800))
+curve(pnorm(x, par_n[1], par_n[2]), add = TRUE, col = warna["Normal"], lwd = 2)
+curve(plnorm(x, par_l[1], par_l[2]), add = TRUE, col = warna["Lognormal"], lwd = 2)
+curve(pgamma(x, shape = par_g[1], scale = par_g[2]), add = TRUE, col = warna["Gamma"], lwd = 2)
+legend("bottomright", c("Empiris", names(warna)), col = c("black", warna), lwd = 2, bty = "n")
+dev.off()
+
+# 8h. Sebaran rata-rata sampel Monte Carlo
+png(file.path(DIR_GRAFIK, "monte_carlo_mean.png"), 1500, 600, res = 150); par(mfrow = c(1, 3), cex = 1.1)
+for (k in names(sim)) {
+  hist(mc_mean[, k], breaks = 30, col = adjustcolor(warna[k], .4), border = "white",
+       main = paste("Rata-rata sampel:", k), xlab = paste0("Rata-rata AGB (m = ", M_SAMPEL_MC, ")"),
+       xlim = c(80, 165))
+  abline(v = mean(sim[[k]]), lwd = 2, lty = 2)
+}
+invisible(dev.off())
+
+```
+
+```{r}
+cat("\n PEMERIKSAAN FILE GRAFIK \n")
+
+list.files(
+  DIR_GRAFIK,
+  pattern = "\\.png$",
+  full.names = TRUE
+)
+```
+
+```{r}
+# ----------------------------------------------------------------------
+# 9. REPRODUKSIBILITAS
+# ----------------------------------------------------------------------
+write.csv(data.frame(
+  Komponen = c("R version", "Seed PBA tunggal", "Seed replikasi", "Seed bootstrap KS",
+               "Seed Monte Carlo", "n bilangan acak", "Replikasi", "B bootstrap",
+               "Ukuran sampel Monte Carlo", "Alpha"),
+  Nilai = c(R.version.string, SEED, SEED + 1, SEED + 2, SEED + 3, n, N_MC, B_BOOT,
+            M_SAMPEL_MC, ALPHA)),
+  file.path(DIR_TABEL, "pengaturan_simulasi.csv"), row.names = FALSE)
+
+writeLines(capture.output(sessionInfo()), file.path(DIR_TABEL, "sessionInfo_R.txt"))
+
+cat("\n SELESAI \nTabel:", DIR_TABEL, "| Grafik:", DIR_GRAFIK, "|", R.version.string, "\n")
+
+```
